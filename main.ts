@@ -134,12 +134,17 @@ function decodePng(bytes) {
   const rgba = new Uint8Array(n * 4);
   if (colourType === 6) rgba.set(samples);
   else if (colourType === 2) {
+    // Defensive: a short tRNS used to read undefined bytes (coerced to 0),
+    // silently keying transparency on the wrong colour. Per spec it is 6 bytes.
+    if (trns !== null && trns.length < 6) throw new Error(`short tRNS (${trns.length} bytes, need 6)`);
     const key = trns === null ? -1 : (trns[1] << 16) | (trns[3] << 8) | trns[5];
     for (let i = 0, s = 0, d = 0; i < n; i++, s += 3, d += 4) {
       rgba[d] = samples[s]; rgba[d + 1] = samples[s + 1]; rgba[d + 2] = samples[s + 2];
       rgba[d + 3] = ((samples[s] << 16) | (samples[s + 1] << 8) | samples[s + 2]) === key ? 0 : 255;
     }
   } else if (colourType === 0) {
+    // Defensive: same short-tRNS trap as colour type 2; per spec it is 2 bytes.
+    if (trns !== null && trns.length < 2) throw new Error(`short tRNS (${trns.length} bytes, need 2)`);
     const key = trns === null ? -1 : trns[1];
     for (let i = 0, d = 0; i < n; i++, d += 4) {
       const g = samples[i];
@@ -152,9 +157,15 @@ function decodePng(bytes) {
       rgba[d + 3] = samples[s + 1];
     }
   } else {
+    // Defensive: a palette image without PLTE, or a palette index beyond the
+    // palette, used to fail silently (TypeError on null, or undefined bytes
+    // coerced to 0) and corrupt pixels in a way verifyExact cannot catch,
+    // because it compares against the same mis-decoded RGBA. Reject loudly.
+    if (palette === null) throw new Error('missing PLTE');
     const entries = palette.length / 3;
     for (let i = 0, d = 0; i < n; i++, d += 4) {
       const e = samples[i];
+      if (e >= entries) throw new Error(`palette index ${e} out of range (${entries} entries)`);
       rgba[d] = palette[e * 3]; rgba[d + 1] = palette[e * 3 + 1]; rgba[d + 2] = palette[e * 3 + 2];
       rgba[d + 3] = trns !== null && e < trns.length ? trns[e] : 255;
     }
@@ -219,13 +230,16 @@ function samplesOf(rgba, ct) {
   return out;
 }
 function paletteForm(rgba, colours, order) {
-  const lum = (c) => 299 * c.rgba[0] + 587 * c.rgba[1] + 114 * c.rgba[2];
+  // Luminance is a pure function of the colour, so compute it once per entry
+  // instead of re-evaluating it on every sort comparison (O(log n) times each).
+  const lumOf = (c) => 299 * c.rgba[0] + 587 * c.rgba[1] + 114 * c.rgba[2];
+  for (const c of colours) c.lum = lumOf(c);
   const entries = [...colours].sort((x, y) => {
     const ta = x.rgba[3] === 255 ? 1 : 0;
     const tb = y.rgba[3] === 255 ? 1 : 0;
     if (ta !== tb) return ta - tb;
     if (ta === 0 && x.rgba[3] !== y.rgba[3]) return x.rgba[3] - y.rgba[3];
-    if (order === 'luminance') return lum(x) - lum(y) || x.word - y.word;
+    if (order === 'luminance') return x.lum - y.lum || x.word - y.word;
     return y.count - x.count || x.word - y.word;
   });
   const index = new Map(entries.map((c, i) => [c.word, i]));
@@ -282,9 +296,17 @@ function filterRow(type, cur, prev, bpp, out) {
     out[i] = cur[i] - paeth(a, b, c);
   }
 }
+// Cost of one filtered byte under the signed-sum heuristic: distance from
+// zero on the signed byte circle (v<128 ? v : 256-v), precomputed once so
+// the per-row scan is a table lookup instead of a branch per byte.
+const SIGNED_COST = (() => {
+  const t = new Uint16Array(256);
+  for (let v = 0; v < 256; v++) t[v] = v < 128 ? v : 256 - v;
+  return t;
+})();
 function signedSum(row) {
   let s = 0;
-  for (let i = 0; i < row.length; i++) { const v = row[i]; s += v < 128 ? v : 256 - v; }
+  for (let i = 0; i < row.length; i++) s += SIGNED_COST[row[i]];
   return s;
 }
 function pairsOf(row, seen, stamp) {
